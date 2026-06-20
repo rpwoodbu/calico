@@ -200,7 +200,7 @@ ifeq ($(BUILDARCH),amd64)
 	ETCD_IMAGE = quay.io/coreos/etcd:$(ETCD_VERSION)
 endif
 
-UBI_IMAGE ?= registry.access.redhat.com/ubi9/ubi-minimal:latest
+UBI_IMAGE ?= registry.access.redhat.com/ubi8/ubi-minimal:latest
 
 ifeq ($(GIT_USE_SSH),true)
 	GIT_CONFIG_SSH ?= git config --global url."ssh://git@github.com/".insteadOf "https://github.com/";
@@ -278,7 +278,7 @@ EXTRA_DOCKER_ARGS += -v $(GOMOD_CACHE):/go/pkg/mod:rw
 GOARCH_FLAGS :=-e GOARCH=$(ARCH)
 
 ifeq ($(ARCH),amd64)
-GOARCH_FLAGS += -e GOAMD64=v2
+GOARCH_FLAGS += -e GOAMD64=v1
 endif
 
 # Location of certificates used in UTs.

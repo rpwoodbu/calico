@@ -16,6 +16,9 @@ ARG BIRD_IMAGE=calico/bird:latest
 ARG BPFTOOL_IMAGE
 ARG UBI_IMAGE
 
+ARG IPTABLES_VER=1.8.8-6
+ARG LIBNFTNL_VER=1.2.2-1
+ARG IPSET_VER=7.11-6
 ARG RUNIT_VER=2.1.2
 
 FROM ${BPFTOOL_IMAGE} AS bpftool
@@ -24,20 +27,53 @@ FROM ${BIRD_IMAGE} AS bird
 
 # Use this build stage to install iptables-legacy and build runit binaries.
 # We need to build runit because there aren't any rpms for it in AlmaLinux or ubi repositories.
-FROM almalinux:9 AS almalinux
+FROM almalinux:8 AS almalinux
 
+ARG IPTABLES_VER
+ARG LIBNFTNL_VER
+ARG IPSET_VER
 ARG RUNIT_VER
+ARG CENTOS_MIRROR_BASE_URL=https://linuxsoft.cern.ch/cern/centos/s9
+ARG LIBNFTNL_SOURCERPM_URL=${CENTOS_MIRROR_BASE_URL}/BaseOS/source/tree/Packages/libnftnl-${LIBNFTNL_VER}.el9.src.rpm
+ARG IPTABLES_SOURCERPM_URL=${CENTOS_MIRROR_BASE_URL}/BaseOS/source/tree/Packages/iptables-${IPTABLES_VER}.el9.src.rpm
+ARG IPTABLES_LEGACY_SOURCERPM_URL=https://archives.fedoraproject.org/pub/archive/epel/9.3/Everything/source/tree/Packages/i/iptables-epel-${IPTABLES_VER}.el9.2.src.rpm
+ARG IPSET_SOURCERPM_URL=${CENTOS_MIRROR_BASE_URL}/BaseOS/source/tree/Packages/ipset-${IPSET_VER}.el9.src.rpm
 
-RUN dnf upgrade -y && dnf install -y epel-release
+# Install build dependencies and security updates.
+RUN dnf install -y 'dnf-command(config-manager)' && \
+    # Enable PowerTools repo for '-devel' packages
+    dnf config-manager --set-enabled powertools && \
+    # Install required packages for building rpms. yum-utils is not required but it gives us yum-builddep to easily install build deps.
+    yum install --allowerasing -y rpm-build yum-utils make && \
+    # Need these to build runit.
+    yum install --allowerasing -y wget glibc-static gcc && \
+    # Ensure all security updates are installed.
+    yum -y update-minimal --security
 
-RUN dnf --enablerepo=crb install -y \
-    iptables-legacy \
-    # Needed for building runit
-    gcc \
-    glibc-static \
-    patch
+# In order to rebuild the iptables RPM, we first need to rebuild the libnftnl RPM because building
+# iptables requires libnftnl-devel but libnftnl-devel is not available on ubi or AlmaLinux repos.
+# (Note: it's not in RHEL8.1 either https://bugzilla.redhat.com/show_bug.cgi?id=1711361).
+# Rebuilding libnftnl will give us libnftnl-devel too.
+RUN rpm -i ${LIBNFTNL_SOURCERPM_URL} && \
+    yum-builddep -y --spec /root/rpmbuild/SPECS/libnftnl.spec && \
+    rpmbuild -bb /root/rpmbuild/SPECS/libnftnl.spec && \
+    # Now install libnftnl and libnftnl-devel
+    rpm -Uv /root/rpmbuild/RPMS/x86_64/libnftnl-${LIBNFTNL_VER}.el8.x86_64.rpm && \
+    rpm -Uv /root/rpmbuild/RPMS/x86_64/libnftnl-devel-${LIBNFTNL_VER}.el8.x86_64.rpm && \
+    # Install source RPM for iptables and install its build dependencies.
+    rpm -i ${IPTABLES_SOURCERPM_URL} && \
+    yum-builddep -y --spec /root/rpmbuild/SPECS/iptables.spec && \
+    rpmbuild -bb /root/rpmbuild/SPECS/iptables.spec && \
+    # iptables-legacy has been deprecated, but to keep the backwards compatibility
+    # we need install source RPM for iptables-legacy and install its build dependencies.
+    rpm -i ${IPTABLES_LEGACY_SOURCERPM_URL} && \
+    yum-builddep -y --spec /root/rpmbuild/SPECS/iptables-epel.spec && \
+    rpmbuild -bb /root/rpmbuild/SPECS/iptables-epel.spec
 
-RUN dnf clean all
+# Install source RPM for ipset and install its build dependencies.
+RUN rpm -i ${IPSET_SOURCERPM_URL} && \
+    yum-builddep -y --spec /root/rpmbuild/SPECS/ipset.spec && \
+    rpmbuild -bb /root/rpmbuild/SPECS/ipset.spec
 
 # Copy the patch that adjusts svlogd log file permissions from 0744 to 0644.
 # This file is used in the next step to apply the patch during the build process.
@@ -53,7 +89,12 @@ RUN curl -sSfL --retry 5 -o /tmp/runit.tar.gz https://ftp.debian.org/debian/pool
 
 FROM ${UBI_IMAGE} AS ubi
 
+ARG IPTABLES_VER
+ARG IPSET_VER
 ARG RUNIT_VER
+
+# Copy in our rpms
+COPY --from=almalinux /root/rpmbuild/RPMS/x86_64/* /tmp/rpms/
 
 # Update base packages to pick up security updates - must do this before adding the AlmaLinux repo,
 # and install the necessary packages from ubi repos.
@@ -65,9 +106,7 @@ RUN microdnf install -y \
     cryptsetup-libs \
     # Needed for iptables
     libpcap libmnl libnfnetlink libnetfilter_conntrack \
-    ipset \
     iputils \
-    nftables \
     # Need arp
     net-tools \
     # Need kmod to ensure ip6tables-save works correctly
@@ -82,26 +121,35 @@ RUN microdnf install -y \
 
 # Since the ubi repos do not contain all the packages we need (e.g. they're missing conntrack-tools),
 # we're using AlmaLinux repos for missing packages.
-COPY --from=almalinux  /etc/yum.repos.d/almalinux-appstream.repo /etc/yum.repos.d/almalinux-appstream.repo
-COPY --from=almalinux  /etc/yum.repos.d/almalinux-baseos.repo /etc/yum.repos.d/almalinux-baseos.repo
-COPY --from=almalinux  /etc/pki/rpm-gpg/RPM-GPG-KEY-AlmaLinux-9 /etc/pki/rpm-gpg/RPM-GPG-KEY-AlmaLinux-9
+COPY almalinux.repo /etc/yum.repos.d/almalinux.repo
 
-RUN microdnf --enablerepo=appstream --enablerepo=baseos install -y \
-    # From appstream - needed for conntrack
+RUN microdnf --enablerepo=baseos install -y \
+    # Needed for conntrack
     libnetfilter_cthelper libnetfilter_cttimeout libnetfilter_queue \
-    conntrack-tools \
-    # From baseos
-    iproute-tc iptables-nft
+    conntrack-tools
+
+# Install iptables-libs via rpm. The libs must installed before installing iproute-tc and nftables via 'microdnf install'
+# otherwise they will pull a different version of iptables-libs as a dependency.
+RUN rpm -i /tmp/rpms/iptables-libs-${IPTABLES_VER}.el8.x86_64.rpm && \
+    rpm -i /tmp/rpms/iptables-legacy-libs-${IPTABLES_VER}.el8.2.x86_64.rpm
+
+# iproute-tc and nftables depend on iptables-libs and should be installed after it.
+RUN microdnf --enablerepo=baseos install iproute-tc nftables
+
+# Install iptables via rpm.
+RUN rpm -i /tmp/rpms/iptables-legacy-${IPTABLES_VER}.el8.2.x86_64.rpm && \
+    rpm -i /tmp/rpms/iptables-nft-${IPTABLES_VER}.el8.x86_64.rpm && \
+    # Install ipset version
+    rpm --force -i /tmp/rpms/ipset-libs-${IPSET_VER}.el8.x86_64.rpm && \
+    rpm -i /tmp/rpms/ipset-${IPSET_VER}.el8.x86_64.rpm && \
+    # Set alternatives
+    alternatives --install /usr/sbin/iptables iptables /usr/sbin/iptables-legacy 1 && \
+    alternatives --install /usr/sbin/ip6tables ip6tables /usr/sbin/ip6tables-legacy 1
 
 RUN microdnf clean all
 
 # Copy in runit binaries
 COPY --from=almalinux /root/admin/runit-${RUNIT_VER}/command/* /usr/local/bin/
-
-# Copy in xtables-legacy binary and libs
-COPY --from=almalinux /usr/sbin/xtables-legacy-multi /usr/sbin/xtables-legacy-multi
-COPY --from=almalinux /lib64/libip4tc.so.2 /lib64/libip4tc.so.2
-COPY --from=almalinux /lib64/libip6tc.so.2 /lib64/libip6tc.so.2
 
 # Set symbolic links for iptables-legacy binaries
 RUN set -eux; \
